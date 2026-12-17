@@ -2,6 +2,7 @@ import type { UniversalTransitState } from '../travel/UniversalTravelController'
 import { knownGalaxyRuntime, type GalaxyRuntime } from '../galaxy/GalaxyRuntime';
 import { ProceduralSystemRuntime } from '../celestial/ProceduralSystemRuntime';
 import { SolarSystem, SOLAR_SYSTEM_FRAME } from '../celestial/SolarSystem';
+import { bodyById as solarBodyById, THALASSA_OCEAN_WORLD, type CelestialBody } from '../celestial/CelestialBody';
 import { bodyFixedToGeodetic, bodyGeodeticToFixed, EARTH } from '../planet/PlanetBody';
 import { bodyProfile } from '../celestial/CelestialBodyProfile';
 import { planetBodyFromCelestial } from '../planet/PlanetBodyAdapter';
@@ -285,10 +286,26 @@ export class UniverseRuntime {
     return [rotated[0] + (orbital?.[0] ?? 0), rotated[1] + (orbital?.[1] ?? 0), rotated[2] + (orbital?.[2] ?? 0)];
   }
 
+  /** Authoritative body lookup in the active system, including auxiliary solar-system bodies. */
+  bodyById(bodyId: string | undefined): CelestialBody | undefined {
+    if (!bodyId) return undefined;
+    const direct = this.activeSystem.bodies.find(body => body.id === bodyId);
+    if (direct) return direct;
+    if (this.activeSystem === this.solarSystem && this.solarSystem.stateOf(bodyId)) {
+      return solarBodyById(bodyId);
+    }
+    return undefined;
+  }
+
   private bodyIdForFrame(frameId: string): string | undefined {
     if (!this.frames.has(frameId)) return undefined;
     const ancestors = new Set(this.frames.chainToRoot(frameId).map(frame => frame.id));
-    return this.activeSystem.bodies.find(body => ancestors.has(body.frameId))?.id;
+    const found = this.activeSystem.bodies.find(body => ancestors.has(body.frameId))?.id;
+    if (found) return found;
+    if (this.activeSystem === this.solarSystem && ancestors.has(THALASSA_OCEAN_WORLD.frameId)) {
+      return THALASSA_OCEAN_WORLD.id;
+    }
+    return undefined;
   }
 
   private syncNavigationAddress(): void {
@@ -352,7 +369,7 @@ export class UniverseRuntime {
 
   private surfaceCoordinates(bodyId: string | undefined) {
     if (bodyId === 'earth' && this.playerPose.frame === MANAUS_FRAME_ID) return this.playerGeodetic();
-    const body = this.activeSystem.bodies.find(body => body.id === bodyId);
+    const body = this.bodyById(bodyId);
     const model = body && bodyProfile(body).hasSolidSurface
       ? body.id === 'earth' ? EARTH : planetBodyFromCelestial(body) : undefined;
     const bodyFrame = body?.frameId;
@@ -627,7 +644,7 @@ export class UniverseRuntime {
    * Returns the new local coordinates so the PlayerController can be teleported there.
    */
   handoffTo(bodyId: string): Vec3 {
-    const body = this.activeSystem.bodies.find(candidate => candidate.id === bodyId);
+    const body = this.bodyById(bodyId);
     const model = body && bodyProfile(body).canLand
       ? body.id === 'earth' ? EARTH : planetBodyFromCelestial(body) : undefined;
     if (!model || !body || !this.frames.has(body.frameId) || !this.frames.has(this.playerPose.frame)) {

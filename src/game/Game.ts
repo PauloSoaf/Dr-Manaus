@@ -1371,7 +1371,7 @@ export class Game {
     if (this.oceanHorizon) {
       const isOceanDomain = !earthRemote && (currentSurfaceType === 'ocean' || currentSurfaceType === 'megawave-ocean' || activeDominantBodyId === 'thalassa');
       const isMegawave = (currentSurfaceType === 'megawave-ocean' || activeDominantBodyId === 'thalassa');
-      const planetRadiusM = activeDominantBodyId === 'thalassa' ? 5_800_000.0 : 6_371_000.0;
+      const planetRadiusM = activeDominantBodyId === 'thalassa' ? 6_200_000.0 : 6_371_000.0;
       this.oceanHorizon.setSolvent(
         isMegawave ? 'megawave-ocean' : 'terrestrial-ocean',
         0,
@@ -3132,7 +3132,7 @@ export class Game {
   /** Geodetic anchor of the surface frame in use, so streamed terrain matches the collision frame. */
   private surfaceAnchorDeg(bodyId: string): { latDeg: number; lonDeg: number } | undefined {
     const frameId = this.surfaceFrameOf(bodyId);
-    const celestial = this.universe.activeSystem.bodies.find(candidate => candidate.id === bodyId);
+    const celestial = this.universe.bodyById(bodyId);
     const model = bodyId === 'earth' ? EARTH : celestial && planetBodyFromCelestial(celestial);
     if (!frameId || !model) return undefined;
     const [xM, yM, zM] = this.universe.frames.get(frameId).originInParent;
@@ -3151,7 +3151,8 @@ export class Game {
       return;
     }
     const provider = bodyId ? this.surfaceProvider(bodyId) : undefined;
-    const body = this.universe.activeSystem.bodies.find(b => b.id === bodyId), surface = provider?.surface ?? (body && surfaceForBody(body));
+    const body = this.universe.bodyById(bodyId),
+      surface = provider?.surface ?? (body && surfaceForBody(body));
     const isPhotosphere = bodyId === 'sun' || (body && bodyProfile(body).landingMode === 'photosphere');
     // Landing frames and teleport sites are both surface frames of the body.
     const surfaceFrame = bodyId ? this.surfaceFrameOf(bodyId) : undefined;

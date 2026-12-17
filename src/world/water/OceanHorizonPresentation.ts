@@ -22,7 +22,7 @@ const SEGMENTS = 128;
 const UP = new Vector3(0, 1, 0);
 const CHUNK_TRANSITION_RADIUS_M = 384.0;
 const EARTH_RADIUS_M = 6_371_000.0;
-const THALASSA_RADIUS_M = 5_800_000.0;
+const THALASSA_RADIUS_M = 6_200_000.0;
 
 interface OceanCoverageSource {
   coversOceanDisk(x: number, z: number, radiusM: number): boolean;

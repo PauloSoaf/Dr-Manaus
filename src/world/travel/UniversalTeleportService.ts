@@ -604,7 +604,7 @@ export class UniversalTeleportService {
           prep.commit();
         }
 
-        const body = universe.activeSystem.bodies.find(b => b.id === bodyId);
+        const body = this.resolveActiveBody(bodyId);
         if (!body) {
           throw new Error(`Corpo celeste "${bodyId}" não encontrado no sistema.`);
         }
@@ -669,7 +669,7 @@ export class UniversalTeleportService {
           prep.commit();
         }
 
-        const body = universe.activeSystem.bodies.find(b => b.id === bodyId);
+        const body = this.resolveActiveBody(bodyId);
         if (!body) {
           throw new Error(`Corpo celeste "${bodyId}" não encontrado no sistema ativo.`);
         }
@@ -825,13 +825,17 @@ export class UniversalTeleportService {
     }
   }
 
+  private resolveActiveBody(bodyId: string) {
+    return this.context.universe.bodyById(bodyId);
+  }
+
   /**
    * The requested altitude is height above the ground, or above the sea over water. Surface
    * frames are anchored on the reference ellipsoid, so the relief under the anchor is added.
    */
   private arrivalHeight(bodyId: string, frameId: string, altitudeM: number): number {
     const clearance = Math.max(1, Number.isFinite(altitudeM) ? altitudeM : 2);
-    const body = this.context.universe.activeSystem.bodies.find(b => b.id === bodyId);
+    const body = this.resolveActiveBody(bodyId);
     const surface = body && surfaceForBody(body);
     if (!surface) return clearance;
     const { frames } = this.context.universe;
@@ -863,7 +867,7 @@ export class UniversalTeleportService {
       frames.remove(oldest);
     }
 
-    const celestial = this.context.universe.activeSystem.bodies.find(b => b.id === bodyId);
+    const celestial = this.resolveActiveBody(bodyId);
     const model = bodyId === 'earth' ? EARTH : celestial && planetBodyFromCelestial(celestial);
     if (!model) throw new Error(`Corpo celeste "${bodyId}" não encontrado no sistema.`);
     const fixedFrameId = bodyId === 'earth' ? EARTH_FIXED_FRAME_ID : `${bodyId}/fixed`;

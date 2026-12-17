@@ -16,6 +16,7 @@ import { MANAUS_FRAME_ID } from '../src/world/spatial/ManausFrameAdapter';
 import { BuildingGeneratorContext } from '../src/world/spatial/ActiveSurfaceOrigin';
 import { degToRad, radToDeg } from '../src/world/spatial/units';
 import { WORLD } from '../src/core/config';
+import { THALASSA_OCEAN_WORLD } from '../src/world/celestial/CelestialBody';
 import { foundationLab } from './helpers/foundation-lab';
 
 type BoundGame = { bindSurfacePhysics(): void; surfacePhysicsState: { domain: string; frame: string; gravityMps2: number } };
@@ -152,4 +153,35 @@ test('a nearby new surface anchor regenerates chunks even when the rounded regio
     BuildingGeneratorContext.activeOrigin = previousOrigin;
     globalThis.document = previousDocument;
   }
+});
+
+test('Thalassa URI teleport binds its surface frame, abyssal seabed and gravity, and returns cleanly to Manaus (F01-07)', async t => {
+  const w = world(t);
+  const uri = 'drm:v1://?kind=surface&gal=milky_way&sys=sol&body=thalassa&lat=0&lon=0&alt=250';
+  const result = await w.service.teleport(uri);
+  assert.equal(result.success, true, result.message);
+  assert.ok(w.universe.player.frame.startsWith('thalassa/surface/'), `frame ${w.universe.player.frame}`);
+  assert.equal(w.universe.telemetry.dominantBody, 'thalassa');
+  assert.ok(Math.abs(w.lab.player.position.y - 250) < 1, `expected arrival 250 m above sea level, got ${w.lab.player.position.y}`);
+
+  w.frame();
+  assert.equal(w.game.surfacePhysicsState.domain, 'thalassa');
+  const expectedGravity = surfaceGravityMps2(surfaceForBody(THALASSA_OCEAN_WORLD)!.body);
+  assert.ok(Math.abs(w.game.surfacePhysicsState.gravityMps2 - expectedGravity) < 1e-9);
+  const seabed = PhysicsWorld.terrainHeight(0, 0);
+  assert.ok(Math.abs(seabed - (-4000)) < 1, `expected -4000 m seabed, got ${seabed}`);
+
+  // Orbit teleport to Thalassa also resolves in the active solar system.
+  const orbitResult = await w.service.teleport({
+    kind: 'body-orbit', galaxyId: 'milky_way', systemId: 'sol', bodyId: 'thalassa', altitudeM: 500_000,
+  });
+  assert.equal(orbitResult.success, true, orbitResult.message);
+  assert.equal(w.universe.telemetry.dominantBody, 'thalassa');
+
+  // Clean return to Manaus restores local city frame and physics domain.
+  const back = await w.service.teleport(new Vector3(WORLD.spawn.x, WORLD.spawn.y, WORLD.spawn.z));
+  assert.equal(back.success, true, back.message);
+  assert.equal(w.universe.player.frame, MANAUS_FRAME_ID);
+  w.frame();
+  assert.equal(w.game.surfacePhysicsState.domain, 'manaus');
 });
