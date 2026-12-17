@@ -7,6 +7,13 @@ import { CameraController } from '../src/player/CameraController';
 import { TerrainDestruction } from '../src/world/destruction/TerrainDestruction';
 import { UniverseRuntime } from '../src/world/runtime/UniverseRuntime';
 import { createRenderOrigin } from '../src/world/spatial/RenderOrigin';
+import { MANAUS_FRAME_ID } from '../src/world/spatial/ManausFrameAdapter';
+import { GalaxyMaterializer } from '../src/world/galaxy/GalaxyMaterializer';
+import { ProceduralSystemMaterializer, safeSystemArrivalM } from '../src/world/runtime/ProceduralSystemMaterializer';
+import { HypercruisePresentation } from '../src/rendering/HypercruisePresentation';
+import { TravelDomain } from '../src/world/travel/TravelDomain';
+import { SOLAR_TARGET_ADDRESS, UniversalTargetCatalog } from '../src/world/travel/UniversalTargetCatalog';
+import { UniversalTravelController } from '../src/world/travel/UniversalTravelController';
 import { manausBathymetry } from '../src/world/water/ManausBathymetry';
 import { sampleUniversalLiquid, universalLiquidOrigin, updateUniversalLiquidOrigin } from '../src/world/water/UniversalLiquidSystem';
 import { foundationLab } from './helpers/foundation-lab';
@@ -165,4 +172,118 @@ test('suspending the frame clock advances the liquid phase by at most one simula
   assert.ok(Math.abs(clock.liquidTimeSec - .076) < 1e-12);
   assert.equal(clock.advanceFrameClock(11032), .016);
   assert.ok(Math.abs(clock.liquidTimeSec - .092) < 1e-12);
+});
+
+test('universal transit bounds tab suspension to one simulation frame and preserves round-trip continuity', t => {
+  const universe = new UniverseRuntime({ streaming: false, epochS: 100 });
+  const catalog = new UniversalTargetCatalog(universe.solarSystem);
+  const galaxyRoot = new Group();
+  const hyperRoot = new Group();
+  const camera = new PerspectiveCamera();
+  const galaxyMaterializer = new GalaxyMaterializer(universe, galaxyRoot);
+  const initialGalaxy = galaxyMaterializer.prepare('milky_way');
+  initialGalaxy.install();
+  initialGalaxy.activate();
+  initialGalaxy.complete?.();
+  const noop = { install() {}, activate() {}, dispose() {} };
+  const systemMaterializer = new ProceduralSystemMaterializer(universe, catalog, noop, () => noop, undefined, galaxyMaterializer);
+  const hyperPresentation = new HypercruisePresentation(hyperRoot);
+  const travelDomain = new TravelDomain();
+  const startPos = safeSystemArrivalM(universe.solarSystem);
+  universe.installSystem(universe.solarSystem, SOLAR_TARGET_ADDRESS, startPos);
+  travelDomain.enterSystem({ systemId: 'sol', positionM: startPos, velocityMps: [0, 0, 0] });
+
+  const controller = new UniversalTravelController(universe, catalog, {
+    prepare: plan => systemMaterializer.prepareTravel(plan.resolvedDestination),
+  });
+  const game = Object.assign(Object.create(Game.prototype), {
+    lastTime: 1000,
+    liquidTimeSec: 0,
+    universalTravelController: controller,
+  }) as {
+    advanceFrameClock(time: number): number;
+    stepUniversalTransit(rawDt: number): number;
+    lastTime: number;
+    liquidTimeSec: number;
+  };
+  t.after(() => {
+    controller.dispose();
+    hyperPresentation.dispose();
+    systemMaterializer.current?.dispose();
+    galaxyMaterializer.current?.dispose();
+    universe.dispose();
+  });
+
+  const framesBefore = universe.frames.size;
+  const providersBefore = universe.providers.size;
+  const safety = { grounded: false, localPhysics: false, landing: false, collision: false };
+
+  // Depart Sol for Andromeda via production UniversalTravelController.
+  assert.equal(controller.start(catalog.target('andromeda')!, safety), 'started');
+  assert.equal(universe.locationMode, 'transit');
+
+  // Advance 0.5 s at 60 Hz — still spooling.
+  let clockMs = 1000;
+  for (let i = 0; i < 30; i++) {
+    clockMs += 1000 / 60;
+    const rawDt = game.advanceFrameClock(clockMs);
+    const transitDt = game.stepUniversalTransit(rawDt);
+    hyperPresentation.update(controller.state, camera, transitDt);
+  }
+  assert.equal(controller.state!.phase, 'spool');
+  const epochBeforeSuspend = universe.time;
+  const progressBeforeSuspend = controller.state!.progress;
+
+  // Simulate a 30-second tab suspension: transit and epoch must advance by at most 60 ms (no phase skip, no premature arrival).
+  clockMs += 30_000;
+  const suspendedRawDt = game.advanceFrameClock(clockMs);
+  assert.equal(suspendedRawDt, 30);
+  const suspendedTransitDt = game.stepUniversalTransit(suspendedRawDt);
+  assert.equal(suspendedTransitDt, .06);
+  assert.ok(Math.abs((universe.time - epochBeforeSuspend) - .06) < 1e-12);
+  assert.equal(controller.active, true);
+  assert.equal(controller.state!.phase, 'spool');
+  assert.equal(controller.state!.progress, progressBeforeSuspend);
+  assert.equal(universe.activeGalaxy.id, 'milky_way');
+  hyperPresentation.update(controller.state, camera, suspendedTransitDt);
+
+  // Resume normal cadence until atomic arrival in Andromeda; verify bounded presentation coordinates and monotonic progress.
+  let lastProgress = controller.state!.progress;
+  const seenPhases: string[] = [controller.state!.phase];
+  for (let i = 0; i < 3000 && controller.active; i++) {
+    clockMs += 1000 / 60;
+    const rawDt = game.advanceFrameClock(clockMs);
+    const transitDt = game.stepUniversalTransit(rawDt);
+    const state = controller.state;
+    if (state) {
+      assert.ok(state.progress >= lastProgress);
+      lastProgress = state.progress;
+      if (seenPhases.at(-1) !== state.phase) seenPhases.push(state.phase);
+      hyperPresentation.update(state, camera, transitDt);
+      hyperRoot.traverse(node => assert.ok(node.position.length() < 50_000));
+    }
+  }
+  assert.equal(controller.active, false);
+  assert.equal(universe.locationMode, 'anchored');
+  assert.equal(universe.activeGalaxy.id, 'andromeda');
+  assert.deepEqual(seenPhases, ['spool', 'acceleration', 'cruise', 'deceleration', 'arrival']);
+
+  // Return trip to Sol, also surviving a tab suspension mid-cruise, then restore local Manaus pose cleanly.
+  assert.equal(controller.start(catalog.target('sol')!, safety), 'started');
+  for (let i = 0; i < 3000 && controller.active; i++) {
+    clockMs += i === 240 ? 25_000 : 1000 / 60;
+    const rawDt = game.advanceFrameClock(clockMs);
+    const transitDt = game.stepUniversalTransit(rawDt);
+    assert.ok(transitDt <= .06);
+    hyperPresentation.update(controller.state, camera, transitDt);
+  }
+  assert.equal(controller.active, false);
+  assert.equal(universe.activeGalaxy.id, 'milky_way');
+  assert.equal(universe.activeSystem, universe.solarSystem);
+  assert.equal(universe.frames.size, framesBefore);
+  assert.equal(universe.providers.size, providersBefore);
+  universe.setPlayerPose(MANAUS_FRAME_ID, [38, 2.2, 12]);
+  travelDomain.reset();
+  assert.equal(universe.player.frame, MANAUS_FRAME_ID);
+  assert.equal(travelDomain.localPhysicsActive, true);
 });

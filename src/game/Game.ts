@@ -1051,6 +1051,17 @@ export class Game {
     return elapsed;
   }
 
+  /**
+   * Advances universal transit under the same 60 ms tab-suspension cap used by local physics and
+   * liquid phase, without applying temporal-power slowdown (`worldDt`).
+   */
+  private stepUniversalTransit(rawDt: number): number {
+    if (!this.universalTravelController?.active) return 0;
+    const transitDt = Math.min(.06, Math.max(0, Number.isFinite(rawDt) ? rawDt : 0));
+    this.universalTravelController.update(transitDt);
+    return transitDt;
+  }
+
   private tick = (time: number) => {
     const start = performance.now(), rawDt = this.advanceFrameClock(time);
     if (!rawDt) return;
@@ -1214,7 +1225,7 @@ export class Game {
 
     if (FEATURES.spatialCore) {
       this.rendering.camera.getWorldDirection(this.viewForward);
-      if (this.universalTravelController?.active) { this.universalTravelController.update(rawDt); }
+      if (this.universalTravelController?.active) { this.stepUniversalTransit(rawDt); }
       else if (local) {
         this.universe.update([this.player.position.x, this.player.position.y, this.player.position.z], [this.player.velocity.x, this.player.velocity.y, this.player.velocity.z], dt, [this.viewForward.x, this.viewForward.y, this.viewForward.z]);
       } else if (this.travelDomain.state) {
@@ -1772,12 +1783,12 @@ export class Game {
     this.actorRoot.visible = !inTransit;
     if (bhTransit) {
       this.wormholePresentation ??= new WormholeTunnelPresentation(this.celestialRoot);
-      this.wormholePresentation.update(bhTransit, this.rendering.camera, rawDt);
-      this.hyperPresentation?.update(undefined, this.rendering.camera, rawDt);
+      this.wormholePresentation.update(bhTransit, this.rendering.camera, dt);
+      this.hyperPresentation?.update(undefined, this.rendering.camera, dt);
     } else {
-      this.wormholePresentation?.update(undefined, this.rendering.camera, rawDt);
+      this.wormholePresentation?.update(undefined, this.rendering.camera, dt);
       if (this.universalTravelController?.active) {
-        this.hyperPresentation?.update(transit, this.rendering.camera, rawDt);
+        this.hyperPresentation?.update(transit, this.rendering.camera, dt);
       } else if (this.flightTelemetry && this.flightTelemetry.speedMps > 10 * 299_792_458) {
         this.hyperPresentation ??= new HypercruisePresentation(this.celestialRoot);
         const { forward: camFwd } = cameraFlightAxes(this.rendering.camera);
@@ -1789,20 +1800,20 @@ export class Game {
             phase: 'cruise',
           },
           this.rendering.camera,
-          rawDt,
+          dt,
         );
       } else {
-        this.hyperPresentation?.update(undefined, this.rendering.camera, rawDt);
+        this.hyperPresentation?.update(undefined, this.rendering.camera, dt);
       }
     }
     if (this.cosmicNebulae) {
-      this.cosmicNebulae.update(this.rendering.camera.position, rawDt);
+      this.cosmicNebulae.update(this.rendering.camera.position, dt);
     }
     if (this.portals) {
-      this.portals.update(this.rendering.camera, rawDt);
+      this.portals.update(this.rendering.camera, dt);
       this.portals.renderPortals(this.rendering.renderer, this.rendering.scene, this.rendering.camera);
     }
-    this.hud.diegetic.update(this.rendering.camera, rawDt, this.getAllTargets(), this.powers.softTargetInfo.id ?? undefined);
+    this.hud.diegetic.update(this.rendering.camera, dt, this.getAllTargets(), this.powers.softTargetInfo.id ?? undefined);
     this.hlodSystem.evaluate(this.rendering.camera);
     // GTA / RAGE-style hierarchical frustum culling:
     // Update camera frustum planes and cull non-visible chunks and real city tiles
