@@ -140,6 +140,76 @@ test('the distant disc dissolves over the globe that replaces it, except when it
   assert.equal(sample.visible, false);
 });
 
+test('leaving a physical globe dissolves the distant disc back in before the globe hides (F01-16)', t => {
+  const universe = new UniverseRuntime({ streaming: false, epochS: 0 });
+  const providers = createPlanetProviders(new Group(), universe);
+  const layer = new CelestialBodyVisualLayer(), controller = new CelestialPresentationController(layer);
+  const moon = providers.get('moon')!;
+  t.after(() => { for (const provider of providers.values()) provider.dispose(); layer.dispose(); universe.dispose(); });
+  const centre = universe.activeSystem.positionOf('moon')!;
+  const moveTo = (distanceM: number) => universe.updateSystemPose([centre[0] + distanceM, centre[1], centre[2]], [0, 0, 0], 0);
+  const prepare = (nowS: number, viewportHeightPx = 1080) => {
+    controller.prepare({ universe, planetProviders: providers, fovRad: 1, viewportHeightPx, handoffFadeS: .5, nowS });
+    return controller.renderSamples.find(s => s.bodyId === 'moon')!;
+  };
+
+  // 1. Approach Moon inside render-safe band and let the enter dissolve finish.
+  moveTo(17_000_000);
+  prepare(100);
+  let sample = prepare(101);
+  assert.equal(moon.globe.visible, true);
+  assert.deepEqual([sample.visible, sample.opacity], [false, 0]);
+
+  // 2. Depart smoothly outward until past render-safe range: the distant disc must fade in
+  // continuously while the physical globe stays visible, so the globe hides behind a nearly
+  // opaque disc rather than popping from 0 -> 1 in a single frame.
+  let prevOpacity = 0;
+  let sawIntermediate = false;
+  let lastOpacityBeforeGlobeHide = 0;
+  let globeHid = false;
+  for (let d = 17_500_000; d <= 36_000_000; d += 250_000) {
+    moveTo(d);
+    sample = prepare(101 + (d - 17_000_000) / 10_000_000);
+    assert.ok(sample.opacity >= prevOpacity - 1e-9, `monotonic exit fade at ${d}: ${prevOpacity} -> ${sample.opacity}`);
+    if (moon.globe.visible) {
+      if (sample.opacity > 0.1 && sample.opacity < 0.9) sawIntermediate = true;
+      lastOpacityBeforeGlobeHide = sample.opacity;
+    } else {
+      assert.deepEqual([sample.visible, sample.opacity], [true, 1]);
+      globeHid = true;
+      break;
+    }
+    prevOpacity = sample.opacity;
+  }
+  assert.ok(sawIntermediate, 'distant disc faded through intermediate opacities over the physical globe');
+  assert.ok(globeHid, 'physical globe eventually hid past render-safe range');
+  assert.ok(lastOpacityBeforeGlobeHide >= 0.85, `disc was already ${lastOpacityBeforeGlobeHide} opaque before globe hid`);
+
+  // 3. Departure across the 16 px threshold while still render-safe (time-based exit dissolve)
+  // keeps the coarse globe visible while the disc fades 0 -> 1, and handles mid-fade reversal cleanly.
+  moveTo(17_000_000);
+  prepare(200, 1080);
+  assert.deepEqual([prepare(201, 1080).visible, moon.globe.visible], [false, true]);
+  // Drop viewport height so Moon falls below 16 px while still inside maxRenderMagnitudeM.
+  sample = prepare(202, 60);
+  assert.equal(moon.globe.visible, true, 'coarse globe stays visible at start of timed exit dissolve');
+  assert.equal(sample.opacity, 0);
+  sample = prepare(202.25, 60);
+  assert.equal(moon.globe.visible, true);
+  assert.ok(sample.visible && Math.abs(sample.opacity - .5) < 1e-9);
+  // Reverse back into physical range mid-exit: enter dissolve resumes from 0.5 instead of popping to 1.0.
+  sample = prepare(202.25, 1080);
+  assert.equal(moon.globe.visible, true);
+  assert.ok(sample.visible && Math.abs(sample.opacity - .5) < 1e-9);
+  sample = prepare(202.75, 1080);
+  assert.deepEqual([sample.visible, sample.opacity], [false, 0]);
+  // Depart again and complete the timed exit dissolve: globe hides once disc reaches 1.
+  prepare(203, 60);
+  sample = prepare(203.5, 60);
+  assert.equal(moon.globe.visible, false, 'globe hides once distant disc is fully opaque');
+  assert.deepEqual([sample.visible, sample.opacity], [true, 1]);
+});
+
 test('approaching a planet keeps its distant disc until the sliced globe is ready', t => {
   const universe = new UniverseRuntime({ streaming: false, epochS: 0 });
   const providers = createPlanetProviders(new Group(), universe, undefined, true, { slices: { coarseMs: 0, surfaceMs: 0 } });

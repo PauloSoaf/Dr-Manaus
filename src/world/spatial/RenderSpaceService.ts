@@ -35,6 +35,10 @@ export class RenderSpaceService {
     return cloneRenderOrigin(this.origin);
   }
 
+  get maxRenderMagnitudeM(): number {
+    return this.maxMagnitudeM;
+  }
+
   setOrigin(next: RenderOrigin): void {
     this.origin = cloneRenderOrigin(next);
   }

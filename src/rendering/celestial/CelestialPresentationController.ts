@@ -30,23 +30,59 @@ export class CelestialPresentationController {
   private samples: CelestialRenderSample[] = [];
   private activePhysicalBody?: string;
   private activePhysicalMode: 'off' | 'coarse' | 'surface' = 'off';
-  /** When the physical globe that now represents a body first became drawable. */
-  private handoff?: { bodyId: string; startedS: number };
+  /** Active enter/exit dissolve between the nearer distant disc and the physical globe. */
+  private handoff?: { bodyId: string; direction: 'enter' | 'exit'; startedS: number; fromOpacity: number; lastOpacity: number };
+  /** Last body whose physical globe actually drew, with the disc opacity it ended on. */
+  private drawnPhysical?: { bodyId: string; discOpacity: number };
 
   constructor(private readonly visualLayer: CelestialBodyVisualLayer) {}
 
   /**
-   * Opacity of the distant disc while the physical globe takes over. The disc sits nearer than the
-   * globe, so dissolving it reads as the surface sharpening. A disc taller than the view, as
-   * when arriving on a surface, hands over at once.
+   * Opacity of the distant disc while the physical globe takes over (`enter`: 1 -> 0) or hands
+   * back to the disc (`exit`: 0 -> 1). The disc sits nearer than the globe, so fading it out reads
+   * as sharpening and fading it in hides the globe before it turns off. A disc taller than the
+   * view, as when arriving on a surface, hands over at once.
    */
-  private discOverGlobe(bodyId: string, ctx: CelestialPresentationContext, diameterPx: number): number {
+  private advanceHandoff(
+    bodyId: string,
+    direction: 'enter' | 'exit',
+    ctx: CelestialPresentationContext,
+    diameterPx: number,
+  ): number {
     const duration = ctx.handoffFadeS ?? 0;
-    if (!(duration > 0) || ctx.nowS === undefined) return 0;
-    if (this.handoff?.bodyId !== bodyId) {
-      this.handoff = { bodyId, startedS: diameterPx < ctx.viewportHeightPx ? ctx.nowS : Number.NEGATIVE_INFINITY };
+    const target = direction === 'enter' ? 0 : 1;
+    if (!(duration > 0) || ctx.nowS === undefined) return target;
+    if (diameterPx >= ctx.viewportHeightPx) {
+      this.handoff = { bodyId, direction, startedS: Number.NEGATIVE_INFINITY, fromOpacity: target, lastOpacity: target };
+      return target;
     }
-    return Math.min(1, Math.max(0, 1 - (ctx.nowS - this.handoff.startedS) / duration));
+    if (this.handoff?.bodyId !== bodyId || this.handoff.direction !== direction) {
+      const fromOpacity = this.handoff?.bodyId === bodyId
+        ? this.handoff.lastOpacity
+        : direction === 'exit' && this.drawnPhysical?.bodyId === bodyId
+          ? this.drawnPhysical.discOpacity
+          : direction === 'enter' ? 1 : 0;
+      this.handoff = { bodyId, direction, startedS: ctx.nowS, fromOpacity, lastOpacity: fromOpacity };
+    }
+    const progress = Math.min(1, Math.max(0, (ctx.nowS - this.handoff.startedS) / duration));
+    const opacity = Math.min(1, Math.max(0, this.handoff.fromOpacity + (target - this.handoff.fromOpacity) * progress));
+    this.handoff.lastOpacity = opacity;
+    return opacity;
+  }
+
+  /**
+   * Near the outer edge of render-safe distance (90% to 100% of `maxRenderMagnitudeM`), the nearer
+   * distant disc fades in over the physical globe so leaving a large body never cuts in one frame
+   * when `isRenderSafe` turns false.
+   */
+  private rangeEdgeDiscOpacity(centre: Vec3 | undefined, ctx: CelestialPresentationContext, diameterPx: number): number {
+    const duration = ctx.handoffFadeS ?? 0;
+    if (!centre || !(duration > 0) || ctx.nowS === undefined || diameterPx >= ctx.viewportHeightPx) return 0;
+    const maxMag = ctx.universe.renderSpace.maxRenderMagnitudeM;
+    const fadeStart = maxMag * 0.9;
+    if (!(maxMag > fadeStart)) return 0;
+    const extent = Math.max(Math.abs(centre[0]), Math.abs(centre[1]), Math.abs(centre[2]));
+    return Math.min(1, Math.max(0, (extent - fadeStart) / (maxMag - fadeStart)));
   }
 
   get renderSamples(): readonly CelestialRenderSample[] { return this.samples; }
@@ -72,30 +108,70 @@ export class CelestialPresentationController {
       const profile = bodyProfile(body);
       const hasProvider = profile.hasSolidSurface && (profile.surfaceKind === 'earth' ? !!earth : !!provider);
       const centre = hasProvider ? universe.renderSpace.logicalToRender(body.frameId, [0, 0, 0]) : undefined;
-      const eligible = hasProvider && !!centre && universe.renderSpace.isRenderSafe(centre)
+      const renderSafe = !!centre && universe.renderSpace.isRenderSafe(centre);
+      const eligible = hasProvider && renderSafe
         && projectedDiameterPx(angle, ctx.fovRad, ctx.viewportHeightPx) >= 16
         && handoff?.mode !== 'celestial';
-      return [{ body, position, delta, distance, handoff, angle, provider, profile, eligible }];
+      return [{ body, position, delta, distance, handoff, angle, provider, profile, hasProvider, centre, renderSafe, eligible }];
     });
 
     // Only the largest nearby solid body streams terrain. Distant registered providers stay off.
     const physical = candidates.filter(candidate => candidate.eligible)
       .sort((a, b) => b.angle - a.angle)[0];
-    this.activePhysicalBody = physical?.body.id;
-    this.activePhysicalMode = physical ? physical.handoff?.mode === 'surface' ? 'surface' : 'coarse' : 'off';
-    earth?.setStreamingMode(physical?.profile.surfaceKind === 'earth' ? this.activePhysicalMode : 'off');
-    for (const [id, provider] of providers ?? []) {
-      provider.setStreamingMode(id === physical?.body.id ? this.activePhysicalMode : 'off');
-      if (id !== physical?.body.id) provider.setVisible(false);
+
+    // If a body just left the physical threshold while its globe is still render-safe (for instance
+    // crossing the 16 px or celestial angle limit), keep its coarse globe visible while the nearer
+    // distant disc fades back in over `handoffFadeS`.
+    let exiting: { candidate: typeof candidates[number]; discOpacity: number } | undefined;
+    if (!physical && (ctx.handoffFadeS ?? 0) > 0 && ctx.nowS !== undefined) {
+      const departId = this.handoff?.direction === 'exit' ? this.handoff.bodyId : this.drawnPhysical?.bodyId;
+      const cand = departId ? candidates.find(c => c.body.id === departId) : undefined;
+      if (cand && cand.hasProvider && cand.renderSafe) {
+        const globeReady = cand.profile.surfaceKind === 'earth'
+          ? !!(earth && (earth.readiness().coarseFallbackReady || earth.readiness().viewCoverageReady))
+          : !!(cand.provider && (cand.provider.readiness().coarseCoverageReady || cand.provider.readiness().surfaceCoverageReady));
+        const pres = bodyPresentation(cand.angle, cand.profile.visual, ctx.fovRad, ctx.viewportHeightPx);
+        if (globeReady && pres.presentationDiameterPx < ctx.viewportHeightPx) {
+          const exitOpacity = Math.max(
+            this.advanceHandoff(cand.body.id, 'exit', ctx, pres.presentationDiameterPx),
+            this.rangeEdgeDiscOpacity(cand.centre, ctx, pres.presentationDiameterPx),
+          );
+          if (exitOpacity < 1) exiting = { candidate: cand, discOpacity: exitOpacity };
+          else { this.handoff = undefined; this.drawnPhysical = undefined; }
+        } else {
+          this.handoff = undefined; this.drawnPhysical = undefined;
+        }
+      } else {
+        this.handoff = undefined; this.drawnPhysical = undefined;
+      }
     }
 
-    if (this.handoff && this.handoff.bodyId !== physical?.body.id) this.handoff = undefined;
+    const keptGlobeId = physical?.body.id ?? exiting?.candidate.body.id;
+    this.activePhysicalBody = physical?.body.id;
+    this.activePhysicalMode = physical ? physical.handoff?.mode === 'surface' ? 'surface' : 'coarse' : 'off';
+    earth?.setStreamingMode(
+      physical?.profile.surfaceKind === 'earth' ? this.activePhysicalMode
+        : exiting?.candidate.profile.surfaceKind === 'earth' ? 'coarse' : 'off',
+    );
+    for (const [id, provider] of providers ?? []) {
+      if (id === physical?.body.id) {
+        provider.setStreamingMode(this.activePhysicalMode);
+      } else if (id === exiting?.candidate.body.id) {
+        provider.setStreamingMode('coarse');
+      } else {
+        provider.setStreamingMode('off');
+        provider.setVisible(false);
+      }
+    }
+
+    if (this.handoff && this.handoff.bodyId !== keptGlobeId) this.handoff = undefined;
+    if (this.drawnPhysical && this.drawnPhysical.bodyId !== keptGlobeId) this.drawnPhysical = undefined;
     // Geometric occlusion in logical coordinates: nearer and larger discs hide what lies fully behind them.
     const occlusionBodies: OcclusionBody[] = candidates.map(c => ({ id: c.body.id, delta: c.delta, distanceM: c.distance,
       angularRadiusRad: angularRadiusRad(c.body.equatorialRadiusM, c.distance) }));
     this.samples = candidates.map((candidate, index) => {
       const occludedBy = occludingBodyId(occlusionBodies[index], occlusionBodies);
-      const { body, position, delta, distance, handoff, angle, provider, profile } = candidate;
+      const { body, position, delta, distance, handoff, angle, provider, profile, centre } = candidate;
       const direction = normalizeVec3(universe.frames.convertDirection(
         system.systemFrameId, renderFrame, delta));
       const phaseLightDirection = sunPosition ? normalizeVec3(universe.frames.convertDirection(
@@ -130,9 +206,26 @@ export class CelestialPresentationController {
           provider.setOpacity(globeDraws ? 1 : 0);
         }
         if (globeDraws) {
-          opacity = this.discOverGlobe(body.id, ctx, presentation.presentationDiameterPx);
+          opacity = Math.max(
+            this.advanceHandoff(body.id, 'enter', ctx, presentation.presentationDiameterPx),
+            this.rangeEdgeDiscOpacity(centre, ctx, presentation.presentationDiameterPx),
+          );
           visible &&= opacity > 0;
-        } else if (this.handoff?.bodyId === body.id) this.handoff = undefined;
+          this.drawnPhysical = { bodyId: body.id, discOpacity: opacity };
+        } else {
+          if (this.handoff?.bodyId === body.id) this.handoff = undefined;
+          if (this.drawnPhysical?.bodyId === body.id) this.drawnPhysical = undefined;
+        }
+      } else if (exiting && body.id === exiting.candidate.body.id) {
+        if (provider) {
+          provider.setCentre(position, system.systemFrameId, renderFrame, observer);
+          if (phaseLightDirection) provider.setSunDirection(phaseLightDirection, renderFrame, renderFrame);
+          provider.setVisible(true);
+          provider.setOpacity(1);
+        }
+        opacity = exiting.discOpacity;
+        visible &&= opacity > 0;
+        this.drawnPhysical = { bodyId: body.id, discOpacity: opacity };
       }
       if (profile.surfaceKind === 'earth' && earth && phaseLightDirection) {
         earth.setSunDirection(phaseLightDirection, renderFrame, renderFrame);
