@@ -3,7 +3,7 @@ import type { ReferenceFrameGraph } from '../spatial/ReferenceFrameGraph';
 import { addVec3, cloneVec3, crossVec3, finite, lengthVec3, normalizeVec3, quatFromBasis,
   rotateVec3Inverse, subVec3, type Quat, type Vec3 } from '../spatial/units';
 import {
-  type CelestialBody, SOLAR_SYSTEM_BODIES, bodyById, gravitationalParameter,
+  type CelestialBody, SOLAR_SYSTEM_BODIES, THALASSA_OCEAN_WORLD, TITAN_LEVIATHAN_BODY, bodyById, gravitationalParameter,
 } from './CelestialBody';
 import type { EphemerisProvider } from './EphemerisProvider';
 import { OfflineEphemeris } from './OfflineEphemeris';
@@ -45,6 +45,7 @@ export interface SolarSystemOptions {
  */
 export class SolarSystem implements CelestialSystemRuntime {
   readonly systemFrameId = SOLAR_SYSTEM_FRAME;
+  readonly bodies: readonly CelestialBody[] = SOLAR_SYSTEM_BODIES;
   private readonly ephemeris: EphemerisProvider;
   private readonly states = new Map<string, BodyState>();
   private epochS: number;
@@ -56,14 +57,6 @@ export class SolarSystem implements CelestialSystemRuntime {
   }
 
   get time(): number { return this.epochS; }
-  get bodies(): readonly CelestialBody[] { return this.dynamicBodies; }
-
-  private dynamicBodies: CelestialBody[] = [...SOLAR_SYSTEM_BODIES];
-
-  setSystemBodies(newBodies: readonly CelestialBody[]): void {
-    this.dynamicBodies = [...newBodies];
-    this.update(this.epochS);
-  }
 
   private frameGraph?: ReferenceFrameGraph;
 
@@ -71,10 +64,21 @@ export class SolarSystem implements CelestialSystemRuntime {
   update(epochS: number): void {
     this.epochS = finite(epochS);
     this.states.clear();
-    for (const body of this.dynamicBodies) this.resolve(body);
+    for (const body of this.bodies) this.resolve(body);
+
+    for (const extraBody of [TITAN_LEVIATHAN_BODY, THALASSA_OCEAN_WORLD] as const) {
+      const extraSample = this.ephemeris.sample(extraBody.id, this.epochS);
+      if (extraSample) {
+        this.states.set(extraBody.id, {
+          body: extraBody,
+          positionM: extraSample.positionM,
+          velocityMps: extraSample.velocityMps,
+        });
+      }
+    }
 
     if (this.frameGraph) {
-      for (const body of this.dynamicBodies) {
+      for (const body of this.bodies) {
         const state = this.states.get(body.id);
         if (state && this.frameGraph.has(body.frameId)) {
           const frame = this.frameGraph.get(body.frameId);
@@ -83,6 +87,15 @@ export class SolarSystem implements CelestialSystemRuntime {
           (frame.originInParent as number[])[2] = state.positionM[2];
           const rotation = this.fixedOrientationOf(body.id);
           for (let i = 0; i < 4; i++) frame.rotationToParent[i] = rotation[i];
+        }
+      }
+      for (const extraBody of [TITAN_LEVIATHAN_BODY, THALASSA_OCEAN_WORLD] as const) {
+        const extraState = this.states.get(extraBody.id);
+        if (extraState && this.frameGraph.has(extraBody.frameId)) {
+          const frame = this.frameGraph.get(extraBody.frameId);
+          (frame.originInParent as number[])[0] = extraState.positionM[0];
+          (frame.originInParent as number[])[1] = extraState.positionM[1];
+          (frame.originInParent as number[])[2] = extraState.positionM[2];
         }
       }
     }
@@ -101,7 +114,7 @@ export class SolarSystem implements CelestialSystemRuntime {
     const velocity: Vec3 = sample ? cloneVec3(sample.velocityMps) : [0, 0, 0];
 
     if (body.parentId) {
-      const parent = this.dynamicBodies.find(b => b.id === body.parentId);
+      const parent = this.bodies.find(b => b.id === body.parentId);
       if (parent) {
         const parentState = this.resolve(parent);
         addVec3(local, parentState.positionM, local);
@@ -213,7 +226,7 @@ export class SolarSystem implements CelestialSystemRuntime {
     if (!graph.has(SOLAR_SYSTEM_FRAME)) {
       graph.register(referenceFrame({ id: SOLAR_SYSTEM_FRAME, kind: 'system', label: 'Sistema Solar' }));
     }
-    for (const body of this.dynamicBodies) {
+    for (const body of this.bodies) {
       const state = this.states.get(body.id);
       graph.register(referenceFrame({
         id: body.frameId,
@@ -223,6 +236,19 @@ export class SolarSystem implements CelestialSystemRuntime {
         rotationToParent: this.fixedOrientationOf(body.id),
         label: body.name,
       }));
+    }
+    for (const extraBody of [TITAN_LEVIATHAN_BODY, THALASSA_OCEAN_WORLD] as const) {
+      const extraState = this.states.get(extraBody.id);
+      if (!graph.has(extraBody.frameId)) {
+        graph.register(referenceFrame({
+          id: extraBody.frameId,
+          parentId: SOLAR_SYSTEM_FRAME,
+          kind: 'body-fixed',
+          originInParent: extraState ? cloneVec3(extraState.positionM) : [0, 0, 0],
+          rotationToParent: [0, 0, 0, 1],
+          label: extraBody.name,
+        }));
+      }
     }
   }
 
